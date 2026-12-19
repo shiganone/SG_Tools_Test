@@ -17,6 +17,95 @@ function chainCallback(object, property, callback) {
     }
 }
 
+const VCL_PENDING_QUEUE_KEY = "__vclVideoClipPendingQueuePrompts";
+const VCL_API_HOOK_KEY = "__vclVideoClipApiHookInstalled";
+
+function getVclPendingQueue() {
+    if (!window[VCL_PENDING_QUEUE_KEY]) {
+        window[VCL_PENDING_QUEUE_KEY] = [];
+    }
+    return window[VCL_PENDING_QUEUE_KEY];
+}
+
+function ensureVclApiHook() {
+    if (typeof api === "undefined" || !api || typeof api.queuePrompt !== "function") {
+        return false;
+    }
+    if (api[VCL_API_HOOK_KEY]) {
+        return true;
+    }
+
+    const origApiQueuePrompt = api.queuePrompt;
+    api.queuePrompt = async function (index, prompt, ...args) {
+        const queue = getVclPendingQueue();
+        const options = args[0];
+        const targets = options && Array.isArray(options.partialExecutionTargets)
+            ? options.partialExecutionTargets.map((id) => String(id))
+            : null;
+
+        let matchedIdx = -1;
+        if (queue.length > 0 && targets && targets.length === 1 && prompt && prompt.output) {
+            const targetId = targets[0];
+            matchedIdx = queue.findIndex((task) => !task.consumed && task.targetKey === targetId);
+        }
+
+        let matchedTask = null;
+        let nextPrompt = prompt;
+        if (matchedIdx !== -1) {
+            matchedTask = queue[matchedIdx];
+            matchedTask.consumed = true;
+            matchedTask.dispatched = true;
+            queue.splice(matchedIdx, 1);
+
+            const targetKey = matchedTask.targetKey;
+            const currentNodeOut = prompt.output[targetKey];
+            if (currentNodeOut && currentNodeOut.inputs) {
+                let curClip = currentNodeOut.inputs.clip_data || "{}";
+                let clipObj = {};
+                try {
+                    clipObj = typeof curClip === "string" ? JSON.parse(curClip) : (curClip || {});
+                } catch (err) {
+                    clipObj = {};
+                }
+                clipObj = {
+                    ...clipObj,
+                    __force_fetch__: Date.now(),
+                    __force_fetch_req_id__: matchedTask.requestId
+                };
+                nextPrompt = {
+                    ...prompt,
+                    output: {
+                        ...prompt.output,
+                        [targetKey]: {
+                            ...currentNodeOut,
+                            inputs: {
+                                ...currentNodeOut.inputs,
+                                clip_data: JSON.stringify(clipObj)
+                            }
+                        }
+                    }
+                };
+            }
+        }
+
+        try {
+            const res = await origApiQueuePrompt.apply(api, [index, nextPrompt, ...args]);
+            if (matchedTask) {
+                matchedTask.onSubmitted?.(res);
+            }
+            return res;
+        } catch (err) {
+            if (matchedTask) {
+                matchedTask.onError?.(err);
+            }
+            throw err;
+        }
+    };
+
+    api[VCL_API_HOOK_KEY] = true;
+    return true;
+}
+
 // 统一强鲁棒指针拖拽绑定（使用指针捕获 + 捕获阶段全局监听 + 失焦/取消/按键状态兜底，确保拖出边界或窗口外松手必定释放）
 function bindRobustPointerDrag(captureEl, downEvent, handlers) {
     const { onMove, onEnd } = handlers || {};
@@ -8517,6 +8606,7 @@ app.registerExtension({
                         let timeoutTimer = null;
                         let execGraceTimer = null;
                         let sentPromptId = null;
+                        let pendingTask = null;
 
                         const cleanup = () => {
                             if (isCleanedUp) return;
@@ -8536,6 +8626,14 @@ app.registerExtension({
                                 clearTimeout(execGraceTimer);
                                 execGraceTimer = null;
                             }
+                            if (pendingTask) {
+                                const queue = getVclPendingQueue();
+                                const idx = queue.indexOf(pendingTask);
+                                if (idx !== -1) {
+                                    queue.splice(idx, 1);
+                                }
+                                pendingTask = null;
+                            }
                             if (typeof api !== "undefined" && api.removeEventListener) {
                                 api.removeEventListener("video_clip_loader_params_update", paramsHandler);
                                 api.removeEventListener("executed", executeHandler);
@@ -8547,6 +8645,16 @@ app.registerExtension({
                             if (editorBtn) editorBtn.textContent = origEditorLabel;
                         };
                         node._vcl_abort_fetch = cleanup;
+
+                        const showFailureStatus = (msg) => {
+                            cleanup();
+                            setButtonsState(msg, false);
+                            setTimeout(() => {
+                                if (panelBtn) panelBtn.label = origPanelLabel;
+                                if (editorBtn) editorBtn.textContent = origEditorLabel;
+                                node.graph?.setDirtyCanvas(true, true);
+                            }, 2500);
+                        };
 
                         const paramsHandler = (e) => {
                             const detail = e.detail;
@@ -8677,6 +8785,7 @@ app.registerExtension({
                         const executeHandler = (e) => {
                             const detail = e.detail;
                             if (!detail) return;
+                            if (pendingTask && !pendingTask.dispatched) return;
                             if (sentPromptId && detail.prompt_id && String(detail.prompt_id) !== sentPromptId) return;
 
                             const matchedExec = (e.type === "executed" && (matchNodeId(detail.node) || matchNodeId(detail.display_node)));
@@ -8692,31 +8801,12 @@ app.registerExtension({
 
                         const errorHandler = (e) => {
                             const detail = e.detail;
+                            if (pendingTask && !pendingTask.dispatched) return;
                             if (sentPromptId && detail?.prompt_id && String(detail.prompt_id) !== sentPromptId) {
                                 return;
                             }
                             console.error("[VideoClipLoader] 工作流执行异常或中断:", detail);
-                            cleanup();
-                            setButtonsState("❌ 计算失败", false);
-                            setTimeout(() => {
-                                if (panelBtn) panelBtn.label = origPanelLabel;
-                                if (editorBtn) editorBtn.textContent = origEditorLabel;
-                                node.graph?.setDirtyCanvas(true, true);
-                            }, 2500);
-                        };
-
-                        const recursiveAddNodes = (nodeId, oldOutput, newOutput) => {
-                            if (!oldOutput || !oldOutput[nodeId] || newOutput[nodeId]) return newOutput;
-                            const currentNode = oldOutput[nodeId];
-                            newOutput[nodeId] = currentNode;
-                            if (currentNode.inputs) {
-                                for (const inputValue of Object.values(currentNode.inputs)) {
-                                    if (Array.isArray(inputValue) && inputValue.length >= 1) {
-                                        recursiveAddNodes(String(inputValue[0]), oldOutput, newOutput);
-                                    }
-                                }
-                            }
-                            return newOutput;
+                            showFailureStatus("❌ 计算失败");
                         };
 
                         if (typeof api !== "undefined" && api.addEventListener) {
@@ -8729,16 +8819,14 @@ app.registerExtension({
 
                         timeoutTimer = setTimeout(() => {
                             console.warn("[VideoClipLoader] 从上游节点获取参数超时");
-                            cleanup();
-                            setButtonsState("⚠️ 获取超时", false);
-                            setTimeout(() => {
-                                if (panelBtn) panelBtn.label = origPanelLabel;
-                                if (editorBtn) editorBtn.textContent = origEditorLabel;
-                                node.graph?.setDirtyCanvas(true, true);
-                            }, 2500);
+                            showFailureStatus("⚠️ 获取超时");
                         }, 30000);
 
                         try {
+                            if (typeof app?.queuePrompt !== "function" || !ensureVclApiHook()) {
+                                throw new Error("官方队列接口不可用");
+                            }
+
                             const p = await app.graphToPrompt();
                             const oldOutput = p?.output || {};
                             const rawId = String(node.id);
@@ -8750,80 +8838,45 @@ app.registerExtension({
                                 throw new Error("未在当前工作流中找到目标节点");
                             }
 
-                            const prunedOutput = {};
-                            recursiveAddNodes(targetKey, oldOutput, prunedOutput);
-
-                            if (prunedOutput[targetKey]?.inputs) {
-                                let curClip = prunedOutput[targetKey].inputs.clip_data || "{}";
-                                let clipObj = {};
-                                try {
-                                    clipObj = typeof curClip === "string" ? JSON.parse(curClip) : (curClip || {});
-                                } catch (err) {
-                                    clipObj = {};
-                                }
-                                clipObj = {
-                                    ...clipObj,
-                                    __force_fetch__: Date.now(),
-                                    __force_fetch_req_id__: requestId
-                                };
-                                prunedOutput[targetKey] = {
-                                    ...prunedOutput[targetKey],
-                                    inputs: {
-                                        ...prunedOutput[targetKey].inputs,
-                                        clip_data: JSON.stringify(clipObj)
+                            pendingTask = {
+                                targetKey,
+                                requestId,
+                                consumed: false,
+                                dispatched: false,
+                                onSubmitted: (resJson) => {
+                                    if (resJson?.prompt_id) {
+                                        sentPromptId = String(resJson.prompt_id);
                                     }
-                                };
-                            }
-
-                            const payloadBody = JSON.stringify({
-                                client_id: typeof api !== "undefined" ? api.clientId : undefined,
-                                prompt: prunedOutput,
-                                extra_data: {
-                                    extra_pnginfo: {
-                                        workflow: p?.workflow || (app.graph && app.graph.serialize())
+                                    if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
+                                        console.error("[VideoClipLoader] 节点校验错误:", resJson.node_errors);
+                                        showFailureStatus("❌ 参数校验失败");
                                     }
-                                }
-                            });
+                                },
+                                onError: (err) => {
+                                    console.error("[VideoClipLoader] 从上游节点获取失败:", err);
+                                    showFailureStatus("❌ 触发失败");
+                                },
+                            };
+                            getVclPendingQueue().push(pendingTask);
 
-                            const res = (typeof api !== "undefined" && typeof api.fetchApi === "function")
-                                ? await api.fetchApi("/prompt", {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json" },
-                                    body: payloadBody
-                                })
-                                : await fetch(window.location.pathname.replace(/\/$/, "") + "/prompt", {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json" },
-                                    body: payloadBody
-                                });
-
-                            if (!res.ok) {
-                                throw new Error("请求被拒绝: " + res.status);
+                            let queuedAccepted = false;
+                            const queueingListener = () => {
+                                queuedAccepted = true;
+                            };
+                            api?.addEventListener?.("promptQueueing", queueingListener, { once: true });
+                            let ok = false;
+                            try {
+                                ok = await app.queuePrompt(0, 1, { queueNodeIds: [targetKey] });
+                            } finally {
+                                api?.removeEventListener?.("promptQueueing", queueingListener);
                             }
 
-                            const resJson = await res.json().catch(() => null);
-                            if (resJson?.prompt_id) {
-                                sentPromptId = String(resJson.prompt_id);
-                            }
-                            if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
-                                console.error("[VideoClipLoader] 节点校验错误:", resJson.node_errors);
-                                cleanup();
-                                setButtonsState("❌ 参数校验失败", false);
-                                setTimeout(() => {
-                                    if (panelBtn) panelBtn.label = origPanelLabel;
-                                    if (editorBtn) editorBtn.textContent = origEditorLabel;
-                                    node.graph?.setDirtyCanvas(true, true);
-                                }, 2500);
+                            if (!isCleanedUp && pendingTask && !pendingTask.dispatched && !queuedAccepted && !ok) {
+                                throw new Error("排队请求被前端拦截或未入队");
                             }
                         } catch (e) {
                             console.error("[VideoClipLoader] 从上游节点获取失败:", e);
-                            cleanup();
-                            setButtonsState("❌ 触发失败", false);
-                            setTimeout(() => {
-                                if (panelBtn) panelBtn.label = origPanelLabel;
-                                if (editorBtn) editorBtn.textContent = origEditorLabel;
-                                node.graph?.setDirtyCanvas(true, true);
-                            }, 2500);
+                            showFailureStatus("❌ 触发失败");
                         }
                     };
 

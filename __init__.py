@@ -1397,18 +1397,59 @@ class StepSplitDualModelGuider:
         return (guider,)
 
 
-# ================= 🚀 节点映射注册 =================
-class ToolsTestExtension(ComfyExtension):
-    @override
-    async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [
-            AspectRatioResolutionSelector,
-            AspectRatioTableResolutionSelector,
-            ImageAddNoiseBalanced,
-        ]
+# ================= 🔗 文本拼接节点 (V3 Autogrow) =================
+class StringConcatAutogrow(io.ComfyNode):
+    """
+    基于 ComfyUI V3 原生 Autogrow 的文本拼接节点：
+    支持自动追加字符串输入接口，并按接口序号顺序直接拼接输出。
+    """
 
-async def comfy_entrypoint() -> ToolsTestExtension:
-    return ToolsTestExtension()
+    @classmethod
+    def define_schema(cls):
+        template = io.Autogrow.TemplatePrefix(
+            input=io.String.Input(
+                "text",
+                default="",
+                optional=True,
+                force_input=True,
+                tooltip="输入要拼接的字符串，连线后会自动追加下一个输入接口",
+            ),
+            prefix="text_",
+            min=1,
+        )
+        return io.Schema(
+            node_id="ToolsTestStringConcat",
+            display_name="🔗 文本拼接",
+            category="工具测试",
+            description="自动追加字符串输入接口，按顺序将所有输入的字符串直接拼接为一个字符串输出。",
+            inputs=[
+                io.Autogrow.Input("texts", optional=True, template=template),
+            ],
+            outputs=[
+                io.String.Output(display_name="text"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, texts: io.Autogrow.Type = None) -> io.NodeOutput:
+        if not texts:
+            return io.NodeOutput("")
+
+        def _sort_key(item):
+            key = str(item[0])
+            tail = key.rsplit("_", 1)[-1]
+            try:
+                return (0, int(tail), key)
+            except ValueError:
+                return (1, 0, key)
+
+        parts = []
+        for _, val in sorted(texts.items(), key=_sort_key):
+            if val is None:
+                continue
+            parts.append(val if isinstance(val, str) else str(val))
+        return io.NodeOutput("".join(parts))
+
 
 try:
     from .video_clip_loader import VideoClipLoader, VideoDataSplitter
@@ -1416,6 +1457,30 @@ except Exception as e:
     print(f"[Tools_Test] 导入 VideoClipLoader / VideoDataSplitter 失败: {e}")
     VideoClipLoader = None
     VideoDataSplitter = None
+
+try:
+    from .bin_tensor_multi_loader import LoadImageBinTensorTest
+except Exception as e:
+    print(f"[Tools_Test] 导入 LoadImageBinTensorTest 失败: {e}")
+    LoadImageBinTensorTest = None
+
+class ToolsTestExtension(ComfyExtension):
+    @override
+    async def get_node_list(self) -> list[type[io.ComfyNode]]:
+        nodes: list[type[io.ComfyNode]] = [
+            AspectRatioResolutionSelector,
+            AspectRatioTableResolutionSelector,
+            ImageAddNoiseBalanced,
+            StringConcatAutogrow,
+        ]
+        if VideoClipLoader is not None:
+            nodes.append(VideoClipLoader)
+        if LoadImageBinTensorTest is not None:
+            nodes.append(LoadImageBinTensorTest)
+        return nodes
+
+async def comfy_entrypoint() -> ToolsTestExtension:
+    return ToolsTestExtension()
 
 try:
     from .template_textbox import TemplateTextboxNode
@@ -1432,6 +1497,7 @@ NODE_CLASS_MAPPINGS = {
     "AudioSlicerPreviewNode": AudioSlicerPreviewNode,
     "VideoFrameAudioSlicer": VideoFrameAudioSlicer,
     "StepSplitDualModelGuider": StepSplitDualModelGuider,
+    "ToolsTestStringConcat": StringConcatAutogrow,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1443,6 +1509,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "AudioSlicerPreviewNode": "✂️ 音频裁剪与预览器 (Audio Slicer)",
     "VideoFrameAudioSlicer": "🎞️ 视频帧索引音频切片 (Video Frame Audio Slicer)",
     "StepSplitDualModelGuider": "🔀 分步双模引导器",
+    "ToolsTestStringConcat": "🔗 文本拼接",
 }
 
 if VideoClipLoader is not None:
@@ -1456,6 +1523,10 @@ if VideoDataSplitter is not None:
 if TemplateTextboxNode is not None:
     NODE_CLASS_MAPPINGS["TemplateTextboxNode"] = TemplateTextboxNode
     NODE_DISPLAY_NAME_MAPPINGS["TemplateTextboxNode"] = "模板文本框"
+
+if LoadImageBinTensorTest is not None:
+    NODE_CLASS_MAPPINGS["LoadImageBinTensorTest"] = LoadImageBinTensorTest
+    NODE_DISPLAY_NAME_MAPPINGS["LoadImageBinTensorTest"] = "🧪 图像多重加载 (Multi Load Image Bin Tensor)"
 
 WEB_DIRECTORY = "./web"
 __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS', 'WEB_DIRECTORY', 'comfy_entrypoint']

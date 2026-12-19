@@ -15,6 +15,83 @@ function chainCallback(object, property, callback) {
     }
 }
 
+const TOOLS_TEST_PENDING_QUEUE_KEY = "__ttToolsTestPendingQueuePrompts";
+const TOOLS_TEST_API_HOOK_KEY = "__ttToolsTestApiHookInstalled";
+
+function getToolsTestPendingQueue() {
+    if (!window[TOOLS_TEST_PENDING_QUEUE_KEY]) {
+        window[TOOLS_TEST_PENDING_QUEUE_KEY] = [];
+    }
+    return window[TOOLS_TEST_PENDING_QUEUE_KEY];
+}
+
+function ensureToolsTestApiHook() {
+    if (typeof api === "undefined" || !api || typeof api.queuePrompt !== "function") {
+        return false;
+    }
+    if (api[TOOLS_TEST_API_HOOK_KEY]) {
+        return true;
+    }
+
+    const origApiQueuePrompt = api.queuePrompt;
+    api.queuePrompt = async function (index, prompt, ...args) {
+        const queue = getToolsTestPendingQueue();
+        const options = args[0];
+        const targets = options && Array.isArray(options.partialExecutionTargets)
+            ? options.partialExecutionTargets.map((id) => String(id))
+            : null;
+
+        let matchedIdx = -1;
+        if (queue.length > 0 && targets && targets.length === 1 && prompt && prompt.output) {
+            const targetId = targets[0];
+            matchedIdx = queue.findIndex((task) => !task.consumed && task.targetKey === targetId);
+        }
+
+        let matchedTask = null;
+        let nextPrompt = prompt;
+        if (matchedIdx !== -1) {
+            matchedTask = queue[matchedIdx];
+            matchedTask.consumed = true;
+            matchedTask.dispatched = true;
+            queue.splice(matchedIdx, 1);
+
+            const targetKey = matchedTask.targetKey;
+            const currentNodeOut = prompt.output[targetKey];
+            if (currentNodeOut && currentNodeOut.inputs && typeof matchedTask.patchInputs === "function") {
+                const patchedInputs = matchedTask.patchInputs(currentNodeOut.inputs);
+                if (patchedInputs && patchedInputs !== currentNodeOut.inputs) {
+                    nextPrompt = {
+                        ...prompt,
+                        output: {
+                            ...prompt.output,
+                            [targetKey]: {
+                                ...currentNodeOut,
+                                inputs: patchedInputs
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        try {
+            const res = await origApiQueuePrompt.apply(api, [index, nextPrompt, ...args]);
+            if (matchedTask) {
+                matchedTask.onSubmitted?.(res);
+            }
+            return res;
+        } catch (err) {
+            if (matchedTask) {
+                matchedTask.onError?.(err);
+            }
+            throw err;
+        }
+    };
+
+    api[TOOLS_TEST_API_HOOK_KEY] = true;
+    return true;
+}
+
 app.registerExtension({
     name: "ToolsTest.UI",
 
@@ -1537,7 +1614,7 @@ function setupSoulXEditorUI(node) {
         return appliedSomething;
     };
 
-    // 🎯 核心逻辑：局部剪枝直发 /prompt + 一次性请求令牌 + PromptServer WebSocket 定向通道
+    // 🎯 核心逻辑：走官方 app.queuePrompt + queueNodeIds 局部执行 + 发送阶段一次性令牌注入 + PromptServer WebSocket 定向通道
     runFetchBtn.onclick = async () => {
         if (runFetchBtn.disabled || node._soulx_fetch_in_flight) return;
 
@@ -1586,6 +1663,7 @@ function setupSoulXEditorUI(node) {
         let execGraceTimer = null;
         let finished = false;
         let sentPromptId = null;
+        let pendingTask = null;
 
         const cleanup = () => {
             if (safetyTimer) {
@@ -1595,6 +1673,14 @@ function setupSoulXEditorUI(node) {
             if (execGraceTimer) {
                 clearTimeout(execGraceTimer);
                 execGraceTimer = null;
+            }
+            if (pendingTask) {
+                const queue = getToolsTestPendingQueue();
+                const idx = queue.indexOf(pendingTask);
+                if (idx !== -1) {
+                    queue.splice(idx, 1);
+                }
+                pendingTask = null;
             }
             if (typeof api !== "undefined" && api.removeEventListener) {
                 api.removeEventListener("soulx_editor_data_update", wsHandler);
@@ -1642,6 +1728,7 @@ function setupSoulXEditorUI(node) {
         const executeHandler = (e) => {
             const detail = e.detail;
             if (!detail) return;
+            if (pendingTask && !pendingTask.dispatched) return;
             if (sentPromptId && detail.prompt_id && String(detail.prompt_id) !== sentPromptId) return;
 
             const matchedExec = (e.type === "executed" && (matchNodeId(detail.node) || matchNodeId(detail.display_node)));
@@ -1668,25 +1755,12 @@ function setupSoulXEditorUI(node) {
 
         const errorHandler = (e) => {
             const detail = e.detail;
+            if (pendingTask && !pendingTask.dispatched) return;
             if (sentPromptId && detail?.prompt_id && String(detail.prompt_id) !== sentPromptId) {
                 return;
             }
             console.error("[SoulX-Singer Editor] 执行异常或中断:", detail);
             onFinish(true, true);
-        };
-
-        const recursiveAddNodes = (nodeId, oldOutput, newOutput) => {
-            if (!oldOutput || !oldOutput[nodeId] || newOutput[nodeId]) return newOutput;
-            const currentNode = oldOutput[nodeId];
-            newOutput[nodeId] = currentNode;
-            if (currentNode.inputs) {
-                for (const inputValue of Object.values(currentNode.inputs)) {
-                    if (Array.isArray(inputValue) && inputValue.length >= 1) {
-                        recursiveAddNodes(String(inputValue[0]), oldOutput, newOutput);
-                    }
-                }
-            }
-            return newOutput;
         };
 
         safetyTimer = setTimeout(() => {
@@ -1695,6 +1769,10 @@ function setupSoulXEditorUI(node) {
         }, 30000);
 
         try {
+            if (typeof app?.queuePrompt !== "function" || !ensureToolsTestApiHook()) {
+                throw new Error("官方队列接口不可用");
+            }
+
             if (typeof api !== "undefined" && api.addEventListener) {
                 api.addEventListener("soulx_editor_data_update", wsHandler);
                 api.addEventListener("executed", executeHandler);
@@ -1705,63 +1783,54 @@ function setupSoulXEditorUI(node) {
 
             const p = await app.graphToPrompt();
             const oldOutput = p?.output || {};
-            const rawId = String(node.id);
-            const targetKey = oldOutput[rawId]
-                ? rawId
-                : Object.keys(oldOutput).find((k) => k === rawId || k.endsWith(`:${rawId}`));
+            const targetKey = oldOutput[targetId]
+                ? targetId
+                : Object.keys(oldOutput).find((k) => k === targetId || k.endsWith(`:${targetId}`));
 
             if (!targetKey) {
                 throw new Error("未在当前工作流中找到目标节点");
             }
 
-            const prunedOutput = {};
-            recursiveAddNodes(targetKey, oldOutput, prunedOutput);
+            const basePrefix = hasMetaConn ? "" : (baseDataWidget?.value || "");
 
-            // 仅在发往后端的临时执行图中注入一次性更新令牌，不提前破坏画布上现有数据
-            if (prunedOutput[targetKey]?.inputs) {
-                const basePrefix = hasMetaConn ? "" : (baseDataWidget?.value || "");
-                prunedOutput[targetKey] = {
-                    ...prunedOutput[targetKey],
-                    inputs: {
-                        ...prunedOutput[targetKey].inputs,
-                        base_data_json: `${basePrefix}#__SOULX_FORCE_UPDATE__:${requestId}`
+            pendingTask = {
+                targetKey,
+                consumed: false,
+                dispatched: false,
+                patchInputs: (inputs) => ({
+                    ...inputs,
+                    base_data_json: `${basePrefix}#__SOULX_FORCE_UPDATE__:${requestId}`
+                }),
+                onSubmitted: (resJson) => {
+                    if (resJson?.prompt_id) {
+                        sentPromptId = String(resJson.prompt_id);
                     }
-                };
-            }
-
-            const payloadBody = JSON.stringify({
-                client_id: typeof api !== "undefined" ? api.clientId : undefined,
-                prompt: prunedOutput,
-                extra_data: {
-                    extra_pnginfo: {
-                        workflow: p?.workflow || (app.graph && app.graph.serialize())
+                    if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
+                        console.error("[SoulX-Singer Editor] 节点校验错误:", resJson.node_errors);
+                        onFinish(true, true);
                     }
-                }
-            });
+                },
+                onError: (err) => {
+                    console.error("[SoulX-Singer Editor] 请求执行失败:", err);
+                    onFinish(true, true);
+                },
+            };
+            getToolsTestPendingQueue().push(pendingTask);
 
-            const res = (typeof api !== "undefined" && typeof api.fetchApi === "function")
-                ? await api.fetchApi("/prompt", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: payloadBody
-                })
-                : await fetch(window.location.pathname.replace(/\/$/, "") + "/prompt", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: payloadBody
-                });
-
-            if (!res.ok) {
-                throw new Error(`请求被拒绝 (${res.status})`);
+            let queuedAccepted = false;
+            const queueingListener = () => {
+                queuedAccepted = true;
+            };
+            api?.addEventListener?.("promptQueueing", queueingListener, { once: true });
+            let ok = false;
+            try {
+                ok = await app.queuePrompt(0, 1, { queueNodeIds: [targetKey] });
+            } finally {
+                api?.removeEventListener?.("promptQueueing", queueingListener);
             }
 
-            const resJson = await res.json().catch(() => null);
-            if (resJson?.prompt_id) {
-                sentPromptId = String(resJson.prompt_id);
-            }
-            if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
-                console.error("[SoulX-Singer Editor] 节点校验错误:", resJson.node_errors);
-                onFinish(true, true);
+            if (!finished && pendingTask && !pendingTask.dispatched && !queuedAccepted && !ok) {
+                throw new Error("排队请求被前端拦截或未入队");
             }
         } catch (e) {
             console.error("请求执行失败:", e);
@@ -4307,7 +4376,7 @@ function setupAspectRatioTableUI(node) {
         resetButton();
     };
 
-    // 10. 更新按钮点击事件（局部剪枝直发 /prompt + 一次性请求令牌 + PromptServer WebSocket 定向通道自收刷新）
+    // 10. 更新按钮点击事件（走官方 app.queuePrompt + queueNodeIds 局部执行 + 发送阶段一次性令牌注入 + PromptServer WebSocket 定向通道自收刷新）
     updateBtn.onclick = async () => {
         if (updateBtn.disabled) return;
         updateBtn.disabled = true;
@@ -4334,6 +4403,7 @@ function setupAspectRatioTableUI(node) {
         let safetyTimer = null;
         let finished = false;
         let sentPromptId = null;
+        let pendingTask = null;
 
         const targetId = String(node.id);
         const matchNodeId = (id) => {
@@ -4346,6 +4416,14 @@ function setupAspectRatioTableUI(node) {
             if (safetyTimer) {
                 clearTimeout(safetyTimer);
                 safetyTimer = null;
+            }
+            if (pendingTask) {
+                const queue = getToolsTestPendingQueue();
+                const idx = queue.indexOf(pendingTask);
+                if (idx !== -1) {
+                    queue.splice(idx, 1);
+                }
+                pendingTask = null;
             }
             if (typeof api !== "undefined" && api.removeEventListener) {
                 api.removeEventListener("tools_test_aspect_ratio_update", wsHandler);
@@ -4393,6 +4471,7 @@ function setupAspectRatioTableUI(node) {
         const executeHandler = (e) => {
             const detail = e.detail;
             if (!detail) return;
+            if (pendingTask && !pendingTask.dispatched) return;
             if (sentPromptId && detail.prompt_id && String(detail.prompt_id) !== sentPromptId) return;
             if (matchNodeId(detail.node) || matchNodeId(detail.display_node)) {
                 const msgData = detail.output?.resolution_data?.[0];
@@ -4404,6 +4483,7 @@ function setupAspectRatioTableUI(node) {
 
         const errorHandler = (e) => {
             const detail = e.detail;
+            if (pendingTask && !pendingTask.dispatched) return;
             if (sentPromptId && detail?.prompt_id && String(detail.prompt_id) !== sentPromptId) {
                 return;
             }
@@ -4419,21 +4499,11 @@ function setupAspectRatioTableUI(node) {
             onFinish(true);
         }, 30000);
 
-        const recursiveAddNodes = (nodeId, oldOutput, newOutput) => {
-            if (!oldOutput || !oldOutput[nodeId] || newOutput[nodeId]) return newOutput;
-            const currentNode = oldOutput[nodeId];
-            newOutput[nodeId] = currentNode;
-            if (currentNode.inputs) {
-                for (const inputValue of Object.values(currentNode.inputs)) {
-                    if (Array.isArray(inputValue) && inputValue.length >= 1) {
-                        recursiveAddNodes(String(inputValue[0]), oldOutput, newOutput);
-                    }
-                }
-            }
-            return newOutput;
-        };
-
         try {
+            if (typeof app?.queuePrompt !== "function" || !ensureToolsTestApiHook()) {
+                throw new Error("官方队列接口不可用");
+            }
+
             if (typeof api !== "undefined" && api.addEventListener) {
                 api.addEventListener("tools_test_aspect_ratio_update", wsHandler);
                 api.addEventListener("executed", executeHandler);
@@ -4443,65 +4513,56 @@ function setupAspectRatioTableUI(node) {
 
             const p = await app.graphToPrompt();
             const oldOutput = p?.output || {};
-            const rawId = String(node.id);
-            const targetKey = oldOutput[rawId]
-                ? rawId
-                : Object.keys(oldOutput).find((k) => k === rawId || k.endsWith(`:${rawId}`));
+            const targetKey = oldOutput[targetId]
+                ? targetId
+                : Object.keys(oldOutput).find((k) => k === targetId || k.endsWith(`:${targetId}`));
 
             if (!targetKey) {
                 throw new Error("未在当前工作流中找到目标节点");
             }
 
-            const prunedOutput = {};
-            recursiveAddNodes(targetKey, oldOutput, prunedOutput);
+            const baseSel = node.properties?.selected_res
+                ? `${node.properties.selected_res.width}x${node.properties.selected_res.height}`
+                : "";
 
-            // 注入一次性更新令牌：仅此次主动点击会触发后端刷新并推送列表，常规工作流运行不带此令牌
-            if (prunedOutput[targetKey]?.inputs) {
-                const baseSel = node.properties?.selected_res
-                    ? `${node.properties.selected_res.width}x${node.properties.selected_res.height}`
-                    : "";
-                prunedOutput[targetKey] = {
-                    ...prunedOutput[targetKey],
-                    inputs: {
-                        ...prunedOutput[targetKey].inputs,
-                        selected_resolution: `${baseSel}#__FORCE_UPDATE__:${requestId}`
+            pendingTask = {
+                targetKey,
+                consumed: false,
+                dispatched: false,
+                patchInputs: (inputs) => ({
+                    ...inputs,
+                    selected_resolution: `${baseSel}#__FORCE_UPDATE__:${requestId}`
+                }),
+                onSubmitted: (resJson) => {
+                    if (resJson?.prompt_id) {
+                        sentPromptId = String(resJson.prompt_id);
                     }
-                };
-            }
-
-            const payloadBody = JSON.stringify({
-                client_id: typeof api !== "undefined" ? api.clientId : undefined,
-                prompt: prunedOutput,
-                extra_data: {
-                    extra_pnginfo: {
-                        workflow: p?.workflow || (app.graph && app.graph.serialize())
+                    if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
+                        console.error("[AspectRatioTableResolutionSelector] 节点校验错误:", resJson.node_errors);
+                        onFinish(true);
                     }
-                }
-            });
+                },
+                onError: (err) => {
+                    console.error("[AspectRatioTableResolutionSelector] 更新分辨率请求失败:", err);
+                    onFinish(true);
+                },
+            };
+            getToolsTestPendingQueue().push(pendingTask);
 
-            const res = (typeof api !== "undefined" && typeof api.fetchApi === "function")
-                ? await api.fetchApi("/prompt", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: payloadBody
-                })
-                : await fetch(window.location.pathname.replace(/\/$/, "") + "/prompt", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: payloadBody
-                });
-
-            if (!res.ok) {
-                throw new Error(`执行请求被拒绝 (${res.status})`);
+            let queuedAccepted = false;
+            const queueingListener = () => {
+                queuedAccepted = true;
+            };
+            api?.addEventListener?.("promptQueueing", queueingListener, { once: true });
+            let ok = false;
+            try {
+                ok = await app.queuePrompt(0, 1, { queueNodeIds: [targetKey] });
+            } finally {
+                api?.removeEventListener?.("promptQueueing", queueingListener);
             }
 
-            const resJson = await res.json().catch(() => null);
-            if (resJson?.prompt_id) {
-                sentPromptId = String(resJson.prompt_id);
-            }
-            if (resJson?.node_errors && Object.keys(resJson.node_errors).length > 0) {
-                console.error("[AspectRatioTableResolutionSelector] 节点校验错误:", resJson.node_errors);
-                onFinish(true);
+            if (!finished && pendingTask && !pendingTask.dispatched && !queuedAccepted && !ok) {
+                throw new Error("排队请求被前端拦截或未入队");
             }
         } catch (e) {
             console.error("更新分辨率请求失败:", e);
