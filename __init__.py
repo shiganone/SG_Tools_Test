@@ -1464,6 +1464,14 @@ except Exception as e:
     print(f"[Tools_Test] 导入 LoadImageBinTensorTest 失败: {e}")
     LoadImageBinTensorTest = None
 
+try:
+    from .for_loop import ToolsTestForLoopStart, ToolsTestForLoopEnd, ToolsTestForLoopStep
+except Exception as e:
+    print(f"[Tools_Test] 导入 ForLoop 节点失败: {e}")
+    ToolsTestForLoopStart = None
+    ToolsTestForLoopEnd = None
+    ToolsTestForLoopStep = None
+
 class ToolsTestExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
@@ -1527,6 +1535,14 @@ if TemplateTextboxNode is not None:
 if LoadImageBinTensorTest is not None:
     NODE_CLASS_MAPPINGS["LoadImageBinTensorTest"] = LoadImageBinTensorTest
     NODE_DISPLAY_NAME_MAPPINGS["LoadImageBinTensorTest"] = "🧪 图像多重加载 (Multi Load Image Bin Tensor)"
+
+if ToolsTestForLoopStart is not None and ToolsTestForLoopEnd is not None:
+    NODE_CLASS_MAPPINGS["ToolsTestForLoopStart"] = ToolsTestForLoopStart
+    NODE_CLASS_MAPPINGS["ToolsTestForLoopEnd"] = ToolsTestForLoopEnd
+    NODE_CLASS_MAPPINGS["ToolsTestForLoopStep"] = ToolsTestForLoopStep
+    NODE_DISPLAY_NAME_MAPPINGS["ToolsTestForLoopStart"] = "🔁 For 循环开始 (ToolsTest)"
+    NODE_DISPLAY_NAME_MAPPINGS["ToolsTestForLoopEnd"] = "🔁 For 循环结束 (ToolsTest)"
+    NODE_DISPLAY_NAME_MAPPINGS["ToolsTestForLoopStep"] = "For 循环步进 (内部)"
 
 WEB_DIRECTORY = "./web"
 __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS', 'WEB_DIRECTORY', 'comfy_entrypoint']
