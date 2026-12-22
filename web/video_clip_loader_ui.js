@@ -218,6 +218,7 @@ function getDefaultClipConfig() {
         crop_ratio_h: 1,
         output_multiple: 8,
         output_megapixels: 1.0,
+        previewMegapixels: 0.5,
         align_mode: "最近",
         crop_x: 0,
         crop_y: 0,
@@ -1031,6 +1032,13 @@ function openVideoClipEditor(node) {
     })();
 
     let draftFps = currentFps;
+    let previewMegapixels = (() => {
+        const raw = Number(savedData.previewMegapixels);
+        if (savedData.previewMegapixels !== undefined && Number.isFinite(raw) && raw >= 0) {
+            return Math.round(Math.min(100, raw) * 100) / 100;
+        }
+        return 0.5;
+    })();
     const formatFpsLabel = (v) => Number((Number(v) || 0).toFixed(3));
 
     // 🌟 物理裁切区域 (crop_x, crop_y, crop_w, crop_h)：优先继承面板已选定参数 🌟
@@ -1257,6 +1265,9 @@ function openVideoClipEditor(node) {
 
     let isEditorClosed = false;
     let previewErrorTimer = null;
+    let previewErrorRetryCount = 0;
+    let activePreviewStreamKey = "";
+    const MAX_PREVIEW_ERROR_RETRIES = 3;
     let noticeTimer = null;
 
     // 🌟 面板参数与轨道变更统一持久化通知 🌟
@@ -1298,7 +1309,8 @@ function openVideoClipEditor(node) {
             autoSegOverlap,
             tailHandling,
             mergeShortTail,
-            mergeShotOverlap
+            mergeShotOverlap,
+            previewMegapixels
         };
         if (!options.lightweightCropOnly) {
             updated.shots = getDerivedShots();
@@ -1647,18 +1659,18 @@ function openVideoClipEditor(node) {
 
     const videoEl = document.createElement("video");
     videoEl.style.cssText = `
+        position: absolute;
+        left: 0;
+        top: 0;
         width: 100%;
         height: 100%;
-        max-width: 100%;
-        max-height: 100%;
-        object-fit: contain;
+        object-fit: fill;
         display: ${hasVideo ? "block" : "none"};
     `;
     videoEl.muted = false;
     videoEl.volume = 1.0;
     videoEl.playsInline = true;
-    videoEl.preload = "auto";
-    videoEl.crossOrigin = "anonymous";
+    videoEl.preload = "metadata";
     previewViewport.appendChild(videoEl);
 
     // 视口无视频时的提示层
@@ -1691,13 +1703,27 @@ function openVideoClipEditor(node) {
     `;
     previewViewport.appendChild(cropOverlayContainer);
 
+    const createCropMask = () => {
+        const el = document.createElement("div");
+        el.style.cssText = `
+            position: absolute;
+            background: rgba(0, 0, 0, 0.65);
+            pointer-events: none;
+        `;
+        cropOverlayContainer.appendChild(el);
+        return el;
+    };
+    const cropMaskTop = createCropMask();
+    const cropMaskBottom = createCropMask();
+    const cropMaskLeft = createCropMask();
+    const cropMaskRight = createCropMask();
+
     const cropBoxEl = document.createElement("div");
     cropBoxEl.id = "vcl-crop-box";
     cropBoxEl.style.cssText = `
         position: absolute;
         box-sizing: border-box;
         border: 2px solid #38bdf8;
-        box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.65);
         cursor: grab;
         pointer-events: auto;
         user-select: none;
@@ -1788,6 +1814,10 @@ function openVideoClipEditor(node) {
         }
         cropOverlayContainer.style.display = "block";
         const bounds = getVideoRenderBounds();
+        videoEl.style.left = bounds.left + "px";
+        videoEl.style.top = bounds.top + "px";
+        videoEl.style.width = bounds.width + "px";
+        videoEl.style.height = bounds.height + "px";
         cropOverlayContainer.style.left = bounds.left + "px";
         cropOverlayContainer.style.top = bounds.top + "px";
         cropOverlayContainer.style.width = bounds.width + "px";
@@ -1802,6 +1832,32 @@ function openVideoClipEditor(node) {
         cropBoxEl.style.top = sy + "px";
         cropBoxEl.style.width = sw + "px";
         cropBoxEl.style.height = sh + "px";
+
+        const maskLeft = Math.max(0, Math.min(bounds.width, sx));
+        const maskTop = Math.max(0, Math.min(bounds.height, sy));
+        const maskRight = Math.max(maskLeft, Math.min(bounds.width, sx + sw));
+        const maskBottom = Math.max(maskTop, Math.min(bounds.height, sy + sh));
+        const maskMidH = Math.max(0, maskBottom - maskTop);
+
+        cropMaskTop.style.left = "0px";
+        cropMaskTop.style.top = "0px";
+        cropMaskTop.style.width = "100%";
+        cropMaskTop.style.height = maskTop + "px";
+
+        cropMaskBottom.style.left = "0px";
+        cropMaskBottom.style.top = maskBottom + "px";
+        cropMaskBottom.style.width = "100%";
+        cropMaskBottom.style.height = Math.max(0, bounds.height - maskBottom) + "px";
+
+        cropMaskLeft.style.left = "0px";
+        cropMaskLeft.style.top = maskTop + "px";
+        cropMaskLeft.style.width = maskLeft + "px";
+        cropMaskLeft.style.height = maskMidH + "px";
+
+        cropMaskRight.style.left = maskRight + "px";
+        cropMaskRight.style.top = maskTop + "px";
+        cropMaskRight.style.width = Math.max(0, bounds.width - maskRight) + "px";
+        cropMaskRight.style.height = maskMidH + "px";
 
         const showEdgeHandles = draftSizeMode !== "输出尺寸为主";
         handleT.style.display = showEdgeHandles ? "block" : "none";
@@ -2202,6 +2258,11 @@ function openVideoClipEditor(node) {
             <button id="vcl-btn-step-forward" ${!hasVideo ? "disabled" : ""} style="padding:2px 7px; background:#333644; color:#d1d5db; border:1px solid #4b5063; border-radius:3px; cursor:pointer; font-size:10px;" title="规则步进 (→)">
                 步进 ▶
             </button>
+            <div style="display:flex; align-items:center; gap:3px; margin-left:6px; background:#1a1b22; padding:1px 6px; border-radius:3px; border:1px solid #373a4a;" title="编辑器预览分辨率（百万像素，0 为原分辨率；仅影响编辑器预览画面与加载速度，不影响输出与裁切坐标精度）">
+                <span style="color:#8d93a5; font-size:10px;">预览</span>
+                <input id="vcl-input-preview-mp" type="number" min="0" max="100" step="0.01" value="${previewMegapixels.toFixed(2)}" ${!hasVideo ? "disabled" : ""} style="width:52px; padding:1px 3px; background:#11131a; color:#38bdf8; border:1px solid #3b4252; border-radius:2px; font-size:10px; font-family:monospace; text-align:right; outline:none;" />
+                <span style="color:#8d93a5; font-size:10px;">MP</span>
+            </div>
         </div>
 
         <div style="display:flex; align-items:center; gap:4px; z-index:10;">
@@ -2778,24 +2839,45 @@ function openVideoClipEditor(node) {
         }
     }
 
-    function refreshPreviewStream() {
+    function teardownPreviewVideo() {
         if (previewErrorTimer) {
             clearTimeout(previewErrorTimer);
             previewErrorTimer = null;
         }
+        previewErrorRetryCount = 0;
+        activePreviewStreamKey = "";
+        try {
+            videoEl.pause();
+            videoEl.onloadeddata = null;
+            videoEl.onerror = null;
+            videoEl.ontimeupdate = null;
+            videoEl.removeAttribute("src");
+            videoEl.load();
+        } catch (e) { }
+    }
+
+    function refreshPreviewStream(forceReload = false) {
         if (!hasVideo || isEditorClosed) {
+            teardownPreviewVideo();
             videoEl.style.display = "none";
             emptyNotice.style.display = "flex";
             return;
         }
-        const streamUrl = api.apiURL(`/tools_test/video_clip_loader/preview?video_path=${encodeURIComponent(currentVideoPath)}&fps=${currentFps}&t=${Date.now()}`);
-        videoEl.src = streamUrl;
-        videoEl.style.display = "block";
-        emptyNotice.style.display = "none";
+        const streamKey = `${currentVideoPath}|${currentFps}|${previewMegapixels.toFixed(2)}`;
+        if (!forceReload && streamKey === activePreviewStreamKey && videoEl.getAttribute("src")) {
+            return;
+        }
 
-        // 当视频流第一批数据就绪时，立即 seek 到当前播放头并渲染画面
+        // 切换新流前先彻底销毁旧播放管线，避免旧解码/缓冲残留
+        teardownPreviewVideo();
+        activePreviewStreamKey = streamKey;
+
+        const streamUrl = api.apiURL(`/tools_test/video_clip_loader/preview?video_path=${encodeURIComponent(currentVideoPath)}&fps=${currentFps}&mp=${previewMegapixels.toFixed(2)}&t=${Date.now()}`);
+
+        // 当视频流第一批数据就绪时，重置重试计数并 seek 到当前播放头
         videoEl.onloadeddata = () => {
-            if (isEditorClosed) return;
+            if (isEditorClosed || activePreviewStreamKey !== streamKey) return;
+            previewErrorRetryCount = 0;
             if (currentFps > 0) {
                 seekToFrame(currentFrame);
             }
@@ -2803,19 +2885,31 @@ function openVideoClipEditor(node) {
             updateCropInputs();
         };
 
-        // 监听错误并在发生异常时自动平滑恢复流连接
+        // 监听错误并按有限次数退避恢复，忽略主动中断错误
         videoEl.onerror = () => {
-            if (isEditorClosed) return;
-            console.warn("[VideoClipLoader] 预览视频流遇到解码或边界异常，尝试自动平滑恢复");
+            if (isEditorClosed || !hasVideo || activePreviewStreamKey !== streamKey) return;
+            const errCode = videoEl.error ? videoEl.error.code : 0;
+            if (errCode === 1) return; // MEDIA_ERR_ABORTED
+            if (previewErrorRetryCount >= MAX_PREVIEW_ERROR_RETRIES) {
+                console.warn("[VideoClipLoader] 预览视频流重试已达上限，停止自动重试");
+                return;
+            }
+            previewErrorRetryCount += 1;
+            const retryDelay = 300 * previewErrorRetryCount;
+            console.warn(`[VideoClipLoader] 预览视频流遇到解码或边界异常，第 ${previewErrorRetryCount}/${MAX_PREVIEW_ERROR_RETRIES} 次重试`);
             if (previewErrorTimer) clearTimeout(previewErrorTimer);
             previewErrorTimer = setTimeout(() => {
                 previewErrorTimer = null;
-                if (!isEditorClosed && hasVideo && videoEl.error) {
+                if (!isEditorClosed && hasVideo && activePreviewStreamKey === streamKey && videoEl.error) {
                     videoEl.src = streamUrl;
                     videoEl.load();
                 }
-            }, 300);
+            }, retryDelay);
         };
+
+        videoEl.src = streamUrl;
+        videoEl.style.display = "block";
+        emptyNotice.style.display = "none";
     }
 
     function updatePlayheadUI(f) {
@@ -6135,6 +6229,29 @@ function openVideoClipEditor(node) {
         seekToFrame(Math.min(totalFrames - 1, currentFrame + 1));
     };
 
+    const previewMpInput = document.getElementById("vcl-input-preview-mp");
+    if (previewMpInput) {
+        const commitPreviewMp = () => {
+            const raw = Number(previewMpInput.value);
+            const normalized = (Number.isFinite(raw) && raw >= 0)
+                ? Math.round(Math.min(100, raw) * 100) / 100
+                : 0.5;
+            previewMpInput.value = normalized.toFixed(2);
+            if (Math.abs(normalized - previewMegapixels) < 1e-6) return;
+            previewMegapixels = normalized;
+            autoPersistPanelSettings({ lightweightCropOnly: true, refreshSegments: false });
+            pausePlayback(false);
+            refreshPreviewStream();
+        };
+        previewMpInput.addEventListener("change", commitPreviewMp);
+        previewMpInput.addEventListener("keydown", (e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+                previewMpInput.blur();
+            }
+        });
+    }
+
     function handleSaveSegmentsAndClose() {
         autoPersistPanelSettings();
         closeEditor();
@@ -6161,15 +6278,7 @@ function openVideoClipEditor(node) {
         overlay.remove();
         document.removeEventListener("keydown", handleKeyDown);
         window.removeEventListener("resize", onWindowResize);
-        try {
-            videoEl.pause();
-            videoEl.onloadeddata = null;
-            videoEl.onerror = null;
-            videoEl.ontimeupdate = null;
-            videoEl.removeAttribute("src");
-            videoEl.src = "";
-            videoEl.load();
-        } catch (e) { }
+        teardownPreviewVideo();
         node._onEditorResolutionUpdated = null;
         node._onEditorCropUpdated = null;
         node._onEditorClipDataUpdated = null;
@@ -6316,7 +6425,11 @@ function openVideoClipEditor(node) {
                     updateCropInputs();
                     autoPersistPanelSettings();
                     node.syncCropWidgets?.();
-                    seekToFrame(0);
+                    if (needRealign) {
+                        seekToFrame(0);
+                    } else if (currentFrame >= totalFrames) {
+                        seekToFrame(Math.max(0, totalFrames - 1));
+                    }
                     if (needRealign) {
                         historyStack.length = 0;
                         redoStack.length = 0;
@@ -6783,7 +6896,6 @@ app.registerExtension({
                         videoEl.onerror = null;
                         try {
                             videoEl.removeAttribute("src");
-                            videoEl.src = "";
                             videoEl.load();
                         } catch (e) { }
                         videoEl.style.display = "none";

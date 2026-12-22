@@ -476,12 +476,40 @@ if PromptServer is not None and hasattr(PromptServer, "instance") and PromptServ
         except Exception:
             target_fps = 30.0
 
-        _, _, orig_fps = await asyncio.to_thread(_get_video_dimensions_cached, full_path)
+        try:
+            preview_mp = float(request.query.get("mp", 0.5))
+            if not math.isfinite(preview_mp) or preview_mp < 0:
+                preview_mp = 0.5
+            preview_mp = round(preview_mp, 2)
+        except Exception:
+            preview_mp = 0.5
+
+        orig_w, orig_h, orig_fps = await asyncio.to_thread(_get_video_dimensions_cached, full_path)
         effective_fps = orig_fps if (orig_fps > 0 and abs(target_fps - orig_fps) < 0.001) else target_fps
-        vf_str = f"setpts=PTS-STARTPTS,fps=fps={effective_fps}"
+
+        vf_filters = ["setpts=PTS-STARTPTS"]
+        scale_filter = ""
+        target_w = 0
+        if preview_mp > 0 and orig_w > 0 and orig_h > 0:
+            target_pixels = preview_mp * 1_000_000.0
+            if (orig_w * orig_h) > target_pixels:
+                scale_ratio = math.sqrt(target_pixels / float(orig_w * orig_h))
+                target_w = max(2, (int(orig_w * scale_ratio) // 2) * 2)
+                scale_filter = f"scale={target_w}:-2:flags=fast_bilinear"
+
+        fps_filter = f"fps=fps={effective_fps}"
+        if scale_filter:
+            if effective_fps > max(1.0, orig_fps):
+                vf_filters.extend([scale_filter, fps_filter])
+            else:
+                vf_filters.extend([fps_filter, scale_filter])
+        else:
+            vf_filters.append(fps_filter)
+        vf_str = ",".join(vf_filters)
+
         temp_dir = _get_preview_temp_dir()
         mtime = os.path.getmtime(full_path) if os.path.isfile(full_path) else 0
-        cache_key = hashlib.md5(f"{full_path}_{mtime}_{effective_fps:.6f}_audio_v3".encode()).hexdigest()
+        cache_key = hashlib.md5(f"{full_path}_{mtime}_{effective_fps:.6f}_w{target_w}_audio_v4".encode()).hexdigest()
         cache_file = os.path.join(temp_dir, f"vcl_preview_{cache_key}.webm")
 
         if os.path.isfile(cache_file) and os.path.getsize(cache_file) > 1024:

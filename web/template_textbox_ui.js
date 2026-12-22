@@ -5,7 +5,7 @@ const EXTENSION_NAME = "Tools_Test.TemplateTextboxNode";
 const TARGET_CLASS = "TemplateTextboxNode";
 const RESERVED_BLOCK_NAMES = new Set(["__template_state__"]);
 const MIN_PANEL_HEIGHT = 270;
-const BOTTOM_MARGIN = 14;
+const BOTTOM_MARGIN = 16;
 
 function chainCallback(object, property, callback) {
     if (object == undefined) return;
@@ -18,6 +18,28 @@ function chainCallback(object, property, callback) {
     } else {
         object[property] = callback;
     }
+}
+
+function getLinkFromGraph(graph, linkId) {
+    if (!graph || linkId === null || linkId === undefined) return null;
+    if (typeof graph.getLink === "function") {
+        const l = graph.getLink(linkId);
+        if (l) return l;
+    }
+    if (graph.links) {
+        if (typeof graph.links.get === "function") {
+            const l = graph.links.get(linkId);
+            if (l) return l;
+        }
+        if (graph.links[linkId]) {
+            return graph.links[linkId];
+        }
+    }
+    if (graph._links && typeof graph._links.get === "function") {
+        const l = graph._links.get(linkId);
+        if (l) return l;
+    }
+    return null;
 }
 
 function getDefaultState() {
@@ -123,6 +145,12 @@ function ensureStylesInjected() {
     const style = document.createElement("style");
     style.id = "ttb-template-textbox-styles";
     style.textContent = `
+        .ttb-panel-wrapper {
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+            box-sizing: border-box;
+        }
         .ttb-panel {
             display: flex;
             flex-direction: column;
@@ -130,7 +158,8 @@ function ensureStylesInjected() {
             padding: 7px 8px;
             box-sizing: border-box;
             width: 100%;
-            height: 100%;
+            flex: 1;
+            min-height: 0;
             background: #1a1d24;
             border: 1px solid #2f3542;
             border-radius: 6px;
@@ -633,9 +662,12 @@ app.registerExtension({
             node._ttbState = getDefaultState();
             node._ttbPresetsCache = [];
             node._ttbDropdownPortal = null;
-            node._ttbLastDrawLayoutKey = "";
-            node._ttbLastPanelLayoutKey = "";
-            node._ttbUserResized = false;
+            node._ttbPendingInputLinks = null;
+            node._ttbNeedsAfterConfigureSync = false;
+            let lastDrawLayoutKey = "";
+            let lastPanelLayoutKey = "";
+            let appliedPanelH = 0;
+            let isApplyingWrapperStyle = false;
 
             const stateWidget = node.widgets?.find((w) => w.name === "__template_state__");
             if (stateWidget) {
@@ -654,8 +686,11 @@ app.registerExtension({
             // ==================================================================
             // 构建一体化底部网页面板（5排）
             // ==================================================================
+            const panelWrapper = document.createElement("div");
+            panelWrapper.className = "ttb-panel-wrapper";
             const panel = document.createElement("div");
             panel.className = "ttb-panel";
+            panelWrapper.appendChild(panel);
 
             // 第1排：保存名输入框 + 保存并覆盖按钮
             const row1 = document.createElement("div");
@@ -1026,25 +1061,40 @@ app.registerExtension({
                 return widgetsH;
             }
 
-            function syncBlocksToNodeNativeControls({ preserveLinks = true, syncInputs = true, heightDelta = 0 } = {}) {
+            function syncBlocksToNodeNativeControls({ preserveLinks = true, syncInputs = true, syncWidgets = true, heightDelta = 0, pendingInputLinks = null } = {}) {
                 node._ttbSyncNativeWidgetsToState?.();
 
                 const blocks = node._ttbState.blocks;
                 const graph = node.graph || app.graph;
 
-                // 1. 同步输入插槽（仅在结构或顺序变化时调整，避免无谓断开已有连线）
+                // 1. 同步输入插槽（按块名匹配保留连线，兼容新版 graph.links Map/getLink API）
                 if (syncInputs) {
                     const oldInputs = Array.isArray(node.inputs) ? [...node.inputs] : [];
-                    const exactMatch =
+                    const hasPendingAuthoritative = pendingInputLinks instanceof Map;
+                    const namesOrderMatch =
                         oldInputs.length === blocks.length &&
                         oldInputs.every((inp, idx) => inp && inp.name === blocks[idx].name);
 
+                    const linksMatchPending = !hasPendingAuthoritative || oldInputs.every((inp) => {
+                        const expectedLink = pendingInputLinks.has(inp.name) ? pendingInputLinks.get(inp.name) : null;
+                        const actualLink = inp && inp.link !== null && inp.link !== undefined ? inp.link : null;
+                        return actualLink === expectedLink;
+                    });
+
+                    const pendingAllInOld = !hasPendingAuthoritative || Array.from(pendingInputLinks.keys()).every((name) =>
+                        oldInputs.some((inp) => inp && inp.name === name)
+                    );
+
+                    const exactMatch = namesOrderMatch && linksMatchPending && pendingAllInOld;
+
                     const isPureAppend =
                         oldInputs.length < blocks.length &&
-                        oldInputs.every((inp, idx) => inp && inp.name === blocks[idx].name);
+                        oldInputs.every((inp, idx) => inp && inp.name === blocks[idx].name) &&
+                        linksMatchPending &&
+                        pendingAllInOld;
 
                     if (exactMatch) {
-                        // 顺序与名称完全一致，补齐缺失的 widget 绑定描述即可，不动任何连线
+                        // 顺序、名称与连线归属完全一致，补齐缺失的 widget 绑定描述即可，不动任何连线
                         for (let i = 0; i < oldInputs.length; i++) {
                             if (!oldInputs[i].widget) {
                                 oldInputs[i].widget = {
@@ -1067,16 +1117,74 @@ app.registerExtension({
                         }
                     } else {
                         const preservedLinks = new Map();
-                        if (preserveLinks && graph && graph.links) {
-                            for (const inp of oldInputs) {
-                                if (inp && inp.link != null && graph.links[inp.link]) {
-                                    const linkObj = graph.links[inp.link];
-                                    preservedLinks.set(inp.name, {
-                                        origin_id: linkObj.origin_id,
-                                        origin_slot: linkObj.origin_slot,
-                                    });
+                        const usedLinkIds = new Set();
+                        const blockNameSet = new Set(blocks.map((b) => b.name));
+
+                        if (preserveLinks && graph) {
+                            // 若处于工作流重载阶段，优先严格以存档 info.inputs 的块名->连线ID为唯一依据，
+                            // 不与可能已被前端向上偏移的 oldInputs 做并集，并按 linkId 去重防止一根线传染到多行
+                            let usedPendingSource = false;
+                            if (hasPendingAuthoritative) {
+                                for (const [inpName, linkId] of pendingInputLinks.entries()) {
+                                    if (!blockNameSet.has(inpName)) continue;
+                                    const linkKey = String(linkId);
+                                    if (usedLinkIds.has(linkKey)) continue;
+                                    const linkObj = getLinkFromGraph(graph, linkId);
+                                    if (
+                                        linkObj &&
+                                        linkObj.origin_id !== undefined &&
+                                        linkObj.origin_slot !== undefined &&
+                                        (linkObj.target_id === undefined || String(linkObj.target_id) === String(node.id))
+                                    ) {
+                                        usedLinkIds.add(linkKey);
+                                        preservedLinks.set(inpName, {
+                                            origin_id: linkObj.origin_id,
+                                            origin_slot: linkObj.origin_slot,
+                                        });
+                                        usedPendingSource = true;
+                                    }
                                 }
                             }
+
+                            // 仅在非重载（增删块/切换模板）或复制粘贴导致存档旧 linkId 全部失效时，才从当前 oldInputs 读取
+                            if (!hasPendingAuthoritative || (pendingInputLinks.size > 0 && !usedPendingSource)) {
+                                for (const inp of oldInputs) {
+                                    if (!inp || !blockNameSet.has(inp.name)) continue;
+                                    if (inp.link === null || inp.link === undefined) continue;
+                                    const linkKey = String(inp.link);
+                                    if (usedLinkIds.has(linkKey)) continue;
+                                    const linkObj = getLinkFromGraph(graph, inp.link);
+                                    if (
+                                        linkObj &&
+                                        linkObj.origin_id !== undefined &&
+                                        linkObj.origin_slot !== undefined &&
+                                        (linkObj.target_id === undefined || String(linkObj.target_id) === String(node.id))
+                                    ) {
+                                        usedLinkIds.add(linkKey);
+                                        preservedLinks.set(inp.name, {
+                                            origin_id: linkObj.origin_id,
+                                            origin_slot: linkObj.origin_slot,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // 非重载阶段若仍有现存连线未能解析出源节点信息，说明图连线表尚未就绪，绝不贸然拆除旧槽位
+                        const hasUnresolvedLiveLink =
+                            preserveLinks &&
+                            !hasPendingAuthoritative &&
+                            oldInputs.some(
+                                (inp) =>
+                                    inp &&
+                                    blockNameSet.has(inp.name) &&
+                                    inp.link !== null &&
+                                    inp.link !== undefined &&
+                                    !preservedLinks.has(inp.name)
+                            );
+
+                        if (hasUnresolvedLiveLink) {
+                            return false;
                         }
 
                         for (let i = oldInputs.length - 1; i >= 0; i--) {
@@ -1114,43 +1222,29 @@ app.registerExtension({
                     }
                 }
 
-                // 2. 重建原生单行文本框控件，严格保持 blocks 从上到下顺序，且始终排在 domWidget 之前
-                const oldDynamicWidgets = (node.widgets || []).filter((w) => w && w._isTtbBlockWidget);
-                for (const w of oldDynamicWidgets) {
-                    if (typeof node.removeWidget === "function") {
-                        node.removeWidget(w);
-                    } else {
-                        const idx = node.widgets.indexOf(w);
-                        if (idx !== -1) node.widgets.splice(idx, 1);
-                    }
-                }
-
-                for (const blk of blocks) {
-                    let w = null;
-                    if (app.widgets?.STRING) {
-                        const created = app.widgets.STRING(
-                            node,
-                            blk.name,
-                            ["STRING", { default: blk.value ?? "", multiline: false }],
-                            app
-                        );
-                        w = created && created.widget ? created.widget : node.widgets[node.widgets.length - 1];
-                    } else if (typeof node.addWidget === "function") {
-                        w = node.addWidget("text", blk.name, blk.value ?? "", () => { }, { multiline: false });
+                // 2. 就地复用原生单行文本框控件，仅增删变更项并保持 blocks 从上到下顺序
+                if (syncWidgets) {
+                    const currentWidgets = Array.isArray(node.widgets) ? node.widgets : [];
+                    const reusableById = new Map();
+                    const reusableByName = new Map();
+                    for (const w of currentWidgets) {
+                        if (!w) continue;
+                        if (w._isTtbBlockWidget) {
+                            if (w._ttbBlockId) reusableById.set(w._ttbBlockId, w);
+                            if (w.name) reusableByName.set(w.name, w);
+                        }
                     }
 
-                    if (w) {
-                        w.name = blk.name;
-                        w.value = blk.value ?? "";
-                        w.options = w.options || {};
-                        w.options.multiline = false;
-                        w._isTtbBlockWidget = true;
-                        w._ttbBlockId = blk.id;
+                    const keptDynamicWidgets = [];
+                    const usedSet = new Set();
 
+                    const bindWidgetHandlers = (w) => {
+                        if (w._ttbBoundHandlers) return;
+                        w._ttbBoundHandlers = true;
                         const origCb = w.callback;
                         w.callback = function (val) {
                             if (origCb) origCb.apply(this, arguments);
-                            const target = node._ttbState.blocks.find((b) => b.id === blk.id);
+                            const target = node._ttbState.blocks.find((b) => b.id === w._ttbBlockId);
                             if (target) {
                                 target.value = val === undefined || val === null ? "" : String(val);
                                 syncStateToHiddenWidget();
@@ -1159,22 +1253,71 @@ app.registerExtension({
 
                         if (w.inputEl) {
                             w.inputEl.addEventListener("input", () => {
-                                const target = node._ttbState.blocks.find((b) => b.id === blk.id);
+                                const target = node._ttbState.blocks.find((b) => b.id === w._ttbBlockId);
                                 if (target) {
                                     target.value = String(w.inputEl.value ?? "");
                                     syncStateToHiddenWidget();
                                 }
                             });
                         }
-                    }
-                }
+                    };
 
-                // 确保 domWidget 始终处于 widgets 数组最末尾（防止新版前端网格锚点错乱）
-                if (node._ttbDomWidget && Array.isArray(node.widgets)) {
-                    const dwIdx = node.widgets.indexOf(node._ttbDomWidget);
-                    if (dwIdx !== -1 && dwIdx !== node.widgets.length - 1) {
-                        node.widgets.splice(dwIdx, 1);
-                        node.widgets.push(node._ttbDomWidget);
+                    for (const blk of blocks) {
+                        let w = reusableById.get(blk.id) || reusableByName.get(blk.name) || null;
+                        if (w && usedSet.has(w)) {
+                            w = null;
+                        }
+                        if (!w) {
+                            if (app.widgets?.STRING) {
+                                const created = app.widgets.STRING(
+                                    node,
+                                    blk.name,
+                                    ["STRING", { default: blk.value ?? "", multiline: false }],
+                                    app
+                                );
+                                w = created && created.widget ? created.widget : node.widgets[node.widgets.length - 1];
+                            } else if (typeof node.addWidget === "function") {
+                                w = node.addWidget("text", blk.name, blk.value ?? "", () => { }, { multiline: false });
+                            }
+                        }
+
+                        if (w) {
+                            usedSet.add(w);
+                            const nextVal = blk.value ?? "";
+                            w.name = blk.name;
+                            w.value = nextVal;
+                            if (w.inputEl && w.inputEl.value !== String(nextVal)) {
+                                w.inputEl.value = String(nextVal);
+                            }
+                            w.options = w.options || {};
+                            w.options.multiline = false;
+                            w._isTtbBlockWidget = true;
+                            w._ttbBlockId = blk.id;
+                            bindWidgetHandlers(w);
+                            keptDynamicWidgets.push(w);
+                        }
+                    }
+
+                    // 仅移除已删除块对应的旧动态控件
+                    const obsoleteWidgets = (node.widgets || []).filter((w) => w && w._isTtbBlockWidget && !usedSet.has(w));
+                    for (const w of obsoleteWidgets) {
+                        if (typeof node.removeWidget === "function") {
+                            node.removeWidget(w);
+                        } else {
+                            const idx = node.widgets.indexOf(w);
+                            if (idx !== -1) node.widgets.splice(idx, 1);
+                        }
+                    }
+
+                    // 重排 widgets：系统隐藏控件在前 -> 动态块控件严格按 blocks 顺序 -> domWidget 始终在最末尾
+                    if (Array.isArray(node.widgets)) {
+                        const leadingWidgets = node.widgets.filter((w) => w && !w._isTtbBlockWidget && w !== node._ttbDomWidget);
+                        const ordered = [...leadingWidgets, ...keptDynamicWidgets];
+                        if (node._ttbDomWidget) {
+                            ordered.push(node._ttbDomWidget);
+                        }
+                        node.widgets.length = 0;
+                        node.widgets.push(...ordered);
                     }
                 }
 
@@ -1198,43 +1341,92 @@ app.registerExtension({
                     }
                 }
 
-                node._ttbLastDrawLayoutKey = "";
+                if (node._ttbDomWidget && (syncInputs || syncWidgets)) {
+                    node._ttbDomWidget.last_y = 0;
+                }
+                lastDrawLayoutKey = "";
                 updatePanelDimensions(true);
                 node.graph?.setDirtyCanvas(true, true);
+                return true;
             }
 
             // ==================================================================
-            // 底部面板动态高度计算（对齐 VideoClipLoader 实测稳定算法）
+            // 底部面板动态高度计算与强锁保护（完全对齐 VideoClipLoader 逻辑）
             // ==================================================================
-            function updatePanelDimensions(forceUpdate = false) {
-                if (!node || !node.size) return;
-                const nodeW = node.size[0] || 360;
-                const nodeH = node.size[1] || 320;
-
+            function getSafePanelGeometry(yCandidate, ignoreCachedY = false) {
+                const nodeW = (node && node.size && node.size[0]) ? node.size[0] : 380;
+                const nodeH = (node && node.size && node.size[1]) ? node.size[1] : 340;
                 const dw = node._ttbDomWidget;
-                let realTopY =
-                    dw && typeof dw.last_y === "number" && dw.last_y > 16
+                const maxValidY = Math.max(40, nodeH - 20);
+
+                if (!ignoreCachedY && typeof yCandidate === "number" && !isNaN(yCandidate) && yCandidate > 16 && yCandidate < maxValidY) {
+                    if (dw) dw.last_y = yCandidate;
+                }
+
+                let realTopY = ignoreCachedY
+                    ? 0
+                    : (dw && typeof dw.last_y === "number" && dw.last_y > 16 && dw.last_y < maxValidY
                         ? dw.last_y
-                        : dw && typeof dw.y === "number" && dw.y > 16
-                            ? dw.y
-                            : 0;
+                        : (dw && typeof dw.y === "number" && dw.y > 16 && dw.y < maxValidY ? dw.y : 0));
 
                 if (!realTopY || realTopY < 20) {
                     realTopY = estimateTopWidgetsAndSlotsHeight();
                 }
 
                 const availH = Math.max(MIN_PANEL_HEIGHT, Math.floor(nodeH - realTopY - BOTTOM_MARGIN));
-                const hStr = `${availH}px`;
-                const layoutKey = `${availH}_${nodeW}_${realTopY}_${node._ttbState.blocks.length}`;
+                return { safeTopY: realTopY, availH, nodeW };
+            }
 
-                if (!forceUpdate && layoutKey === node._ttbLastPanelLayoutKey && panel.style.height === hStr) {
+            function applyLockedPanelHeight(availH) {
+                const hStr = `${availH}px`;
+                const minStr = `${MIN_PANEL_HEIGHT}px`;
+                appliedPanelH = availH;
+                if (
+                    panelWrapper.style.height === hStr &&
+                    panelWrapper.style.maxHeight === hStr &&
+                    panelWrapper.style.minHeight === minStr
+                ) {
+                    return false;
+                }
+                isApplyingWrapperStyle = true;
+                try {
+                    panelWrapper.style.setProperty("height", hStr, "important");
+                    panelWrapper.style.setProperty("max-height", hStr, "important");
+                    panelWrapper.style.setProperty("min-height", minStr, "important");
+                } finally {
+                    isApplyingWrapperStyle = false;
+                }
+                return true;
+            }
+
+            const styleGuardObserver = (typeof MutationObserver !== "undefined")
+                ? new MutationObserver(() => {
+                    if (isApplyingWrapperStyle) return;
+                    if (appliedPanelH >= MIN_PANEL_HEIGHT) {
+                        applyLockedPanelHeight(appliedPanelH);
+                    }
+                })
+                : null;
+            if (styleGuardObserver) {
+                styleGuardObserver.observe(panelWrapper, { attributes: true, attributeFilter: ["style"] });
+            }
+
+            function updatePanelDimensions(forceUpdate = false) {
+                if (!node || !node.size) return;
+                const { availH, nodeW } = getSafePanelGeometry();
+                const hStr = `${availH}px`;
+                const minStr = `${MIN_PANEL_HEIGHT}px`;
+                const styleDrifted = (
+                    panelWrapper.style.height !== hStr ||
+                    panelWrapper.style.maxHeight !== hStr ||
+                    panelWrapper.style.minHeight !== minStr
+                );
+                const layoutKey = `${availH}_${nodeW}_${node._ttbState.blocks.length}`;
+                if (!forceUpdate && !styleDrifted && layoutKey === lastPanelLayoutKey) {
                     return;
                 }
-                node._ttbLastPanelLayoutKey = layoutKey;
-
-                if (panel.style.height !== hStr) {
-                    panel.style.height = hStr;
-                }
+                lastPanelLayoutKey = layoutKey;
+                applyLockedPanelHeight(availH);
             }
 
             // ==================================================================
@@ -1980,38 +2172,79 @@ app.registerExtension({
             // 注册 DOMWidget 并挂接尺寸、重绘、重载与销毁生命周期
             // ==================================================================
             if (typeof node.addDOMWidget === "function") {
-                const domWidget = node.addDOMWidget("template_textbox_panel", "custom_ui", panel, {
+                const domWidget = node.addDOMWidget("template_textbox_panel", "custom_ui", panelWrapper, {
                     serialize: false,
+                    hideInPanel: true,
+                    getHeight() {
+                        return getSafePanelGeometry().availH;
+                    },
+                    getMinHeight() {
+                        return MIN_PANEL_HEIGHT;
+                    },
                     getValue() {
                         return "";
                     },
                     setValue() { },
                 });
 
-                domWidget.computeSize = (width) => [
-                    Math.max(340, width || (node.size ? node.size[0] : 360)),
-                    MIN_PANEL_HEIGHT,
-                ];
+                node._ttbDomWidget = domWidget;
+
+                // 立即锁死初始尺寸，防止首帧与选中瞬间高度闪烁
+                applyLockedPanelHeight(getSafePanelGeometry().availH);
+
+                // computeSize 仅返回固定最小边界，避免与当前 node.size[1] 形成反馈环
+                domWidget.computeSize = () => [340, MIN_PANEL_HEIGHT];
 
                 const origDraw = domWidget.draw;
                 domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+                    const { safeTopY, availH } = getSafePanelGeometry(y);
                     if (origDraw) {
-                        origDraw.apply(this, arguments);
+                        origDraw.call(this, ctx, targetNode, widgetWidth, safeTopY, availH);
                     }
-                    if (typeof y === "number" && y > 16) {
-                        domWidget.last_y = y;
-                    }
-                    const drawKey = `${domWidget.last_y || 0}_${node.size?.[0] || 0}_${node.size?.[1] || 0}_${node._ttbState.blocks.length}`;
-                    if (drawKey !== node._ttbLastDrawLayoutKey) {
-                        node._ttbLastDrawLayoutKey = drawKey;
-                        updatePanelDimensions();
+                    const hStr = `${availH}px`;
+                    const minStr = `${MIN_PANEL_HEIGHT}px`;
+                    const styleDrifted = (
+                        panelWrapper.style.height !== hStr ||
+                        panelWrapper.style.maxHeight !== hStr ||
+                        panelWrapper.style.minHeight !== minStr
+                    );
+                    const drawKey = `${safeTopY}_${node.size?.[0] || 0}_${node.size?.[1] || 0}_${node._ttbState.blocks.length}`;
+                    if (styleDrifted || drawKey !== lastDrawLayoutKey) {
+                        lastDrawLayoutKey = drawKey;
+                        updatePanelDimensions(styleDrifted);
                     }
                 };
-
-                node._ttbDomWidget = domWidget;
             }
 
-            node._ttbRestoreFromStateJson = function (rawJson) {
+            // 选中/取消选中瞬间立即重申并锁死高度，防止新版前端重绘触发底边收缩
+            chainCallback(node, "onSelected", function () {
+                lastDrawLayoutKey = "";
+                updatePanelDimensions(true);
+                requestAnimationFrame(() => updatePanelDimensions(true));
+            });
+            chainCallback(node, "onDeselected", function () {
+                lastDrawLayoutKey = "";
+                updatePanelDimensions(true);
+                requestAnimationFrame(() => updatePanelDimensions(true));
+            });
+
+            node._ttbRunDeferredConfigureSync = function () {
+                if (!node._ttbNeedsAfterConfigureSync) return;
+                const pending = node._ttbPendingInputLinks;
+                const ok = syncBlocksToNodeNativeControls({
+                    preserveLinks: true,
+                    syncInputs: true,
+                    syncWidgets: true,
+                    heightDelta: 0,
+                    pendingInputLinks: pending,
+                });
+                if (ok) {
+                    node._ttbNeedsAfterConfigureSync = false;
+                    node._ttbPendingInputLinks = null;
+                }
+            };
+
+            node._ttbRestoreFromStateJson = function (rawJson, info = null) {
                 let parsed = {};
                 if (typeof rawJson === "string" && rawJson.trim()) {
                     try {
@@ -2031,23 +2264,50 @@ app.registerExtension({
                     selectLabel.textContent = "选择加载模板...";
                 }
 
+                // 仅以存档 info.inputs 的块名->连线ID为唯一来源，并按 linkId 去重，避免与 node.inputs 合并产生重复连线
+                const pendingLinks = new Map();
+                const seenLinkIds = new Set();
+                if (info && Array.isArray(info.inputs)) {
+                    for (const inp of info.inputs) {
+                        if (inp && inp.name && inp.link !== null && inp.link !== undefined) {
+                            const linkKey = String(inp.link);
+                            if (seenLinkIds.has(linkKey)) continue;
+                            seenLinkIds.add(linkKey);
+                            pendingLinks.set(inp.name, inp.link);
+                        }
+                    }
+                } else if (Array.isArray(node.inputs)) {
+                    for (const inp of node.inputs) {
+                        if (inp && inp.name && inp.link !== null && inp.link !== undefined) {
+                            const linkKey = String(inp.link);
+                            if (seenLinkIds.has(linkKey)) continue;
+                            seenLinkIds.add(linkKey);
+                            pendingLinks.set(inp.name, inp.link);
+                        }
+                    }
+                }
+                node._ttbPendingInputLinks = pendingLinks;
+                node._ttbNeedsAfterConfigureSync = true;
+
                 renderPool();
                 renderEditorFromState();
-                // 重载工作流时保留 LiteGraph 恢复的 inputs 与 link，不拆旧连线
-                syncBlocksToNodeNativeControls({ preserveLinks: true, syncInputs: true, heightDelta: 0 });
+                // 仅就地同步文本框控件；输入槽与连线的对齐推迟到全图连线加载完成后的 onAfterGraphConfigured
+                syncBlocksToNodeNativeControls({ preserveLinks: true, syncInputs: false, syncWidgets: true, heightDelta: 0 });
                 updateAddBlockBtnState();
                 syncStateToHiddenWidget();
+
+                // 兼容复制粘贴单节点（不会触发 onAfterGraphConfigured）的情况
+                setTimeout(() => {
+                    if (node._ttbNeedsAfterConfigureSync) {
+                        node._ttbRunDeferredConfigureSync?.();
+                    }
+                }, 0);
             };
 
-            const origOnResize = node.onResize;
-            node.onResize = function (size) {
-                node._ttbUserResized = true;
-                node._ttbLastDrawLayoutKey = "";
-                if (origOnResize) {
-                    origOnResize.apply(this, arguments);
-                }
+            chainCallback(node, "onResize", function () {
+                lastDrawLayoutKey = "";
                 updatePanelDimensions(true);
-            };
+            });
 
             const origOnSerialize = node.onSerialize;
             node.onSerialize = function (o) {
@@ -2065,6 +2325,7 @@ app.registerExtension({
 
             const origOnRemoved = node.onRemoved;
             node.onRemoved = function () {
+                styleGuardObserver?.disconnect();
                 closeTemplateDropdown();
                 if (origOnRemoved) {
                     origOnRemoved.apply(this, arguments);
@@ -2074,7 +2335,6 @@ app.registerExtension({
             // 初始化空白节点界面并后台拉取模板列表
             renderPool();
             renderEditorFromState();
-            updatePanelDimensions(true);
             refreshPresetsList(false);
         });
 
@@ -2086,7 +2346,13 @@ app.registerExtension({
                 raw = info.widgets_values[0];
             }
             if (typeof node._ttbRestoreFromStateJson === "function") {
-                node._ttbRestoreFromStateJson(raw);
+                node._ttbRestoreFromStateJson(raw, info);
+            }
+        });
+
+        chainCallback(nodeType.prototype, "onAfterGraphConfigured", function () {
+            if (typeof this._ttbRunDeferredConfigureSync === "function") {
+                this._ttbRunDeferredConfigureSync();
             }
         });
     },

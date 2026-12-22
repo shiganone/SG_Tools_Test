@@ -4167,13 +4167,17 @@ function setupAspectRatioTableUI(node) {
     };
     hideSelectedResolutionWidget();
 
-    // 1. 创建整体 UI 容器
+    // 1. 创建双层 UI 容器（外层透明无边框 wrapper 对齐 VideoClipLoader / 模板文本框）
+    const panelWrapper = document.createElement("div");
+    panelWrapper.style.cssText = "width:100%; display:flex; flex-direction:column; box-sizing:border-box;";
+
     const container = document.createElement("div");
-    container.style.cssText = "display:flex; flex-direction:column; gap:8px; width:100%; box-sizing:border-box; padding:6px; font-family:sans-serif; user-select:none;";
+    container.style.cssText = "display:flex; flex-direction:column; gap:8px; width:100%; flex:1; min-height:0; box-sizing:border-box; padding:6px; font-family:sans-serif; user-select:none; overflow:hidden;";
+    panelWrapper.appendChild(container);
 
     // 2. 状态信息栏与更新按钮栏
     const headerBar = document.createElement("div");
-    headerBar.style.cssText = "display:flex; justify-content:space-between; align-items:center; background:#0f172a; padding:6px 10px; border-radius:6px; border:1px solid #1e293b; font-size:12px; color:#cbd5e1;";
+    headerBar.style.cssText = "display:flex; justify-content:space-between; align-items:center; flex-shrink:0; background:#0f172a; padding:6px 10px; border-radius:6px; border:1px solid #1e293b; font-size:12px; color:#cbd5e1;";
 
     const infoSpan = document.createElement("span");
     infoSpan.style.cssText = "font-family:monospace; color:#38bdf8;";
@@ -4187,9 +4191,9 @@ function setupAspectRatioTableUI(node) {
     headerBar.appendChild(updateBtn);
     container.appendChild(headerBar);
 
-    // 5. 列表滚动区域
+    // 5. 列表滚动区域（取消 240px 高度上限，随节点高度自由拉伸）
     const listContainer = document.createElement("div");
-    listContainer.style.cssText = "display:flex; flex-direction:column; gap:4px; max-height:240px; overflow-y:auto; overflow-x:hidden; background:#0b0f19; border:1px solid #1e293b; border-radius:6px; padding:4px; box-sizing:border-box;";
+    listContainer.style.cssText = "display:flex; flex-direction:column; gap:4px; flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; background:#0b0f19; border:1px solid #1e293b; border-radius:6px; padding:4px; box-sizing:border-box;";
     container.appendChild(listContainer);
 
     // 自定义美化滚动条与高亮样式
@@ -4570,19 +4574,200 @@ function setupAspectRatioTableUI(node) {
         }
     };
 
-    // 12. 挂载到 ComfyUI 节点 DOM
-    node.addDOMWidget("aspect_ratio_table_panel", "custom_ui", container, {
-        serialize: false,
-        hideOnZoom: false
-    });
+    // 12. 挂载到 ComfyUI 节点 DOM 并对齐 VideoClipLoader / 模板文本框的防收缩高度锁定
+    const AR_DEFAULT_WIDTH = 350;
+    const AR_DEFAULT_HEIGHT = 440;
+    const AR_MIN_PANEL_HEIGHT = 180;
+    const AR_BOTTOM_MARGIN = 16;
+
+    let arDomWidget = null;
+    let arLastDrawLayoutKey = "";
+    let arLastPanelLayoutKey = "";
+    let arIsApplyingStyle = false;
+    let arAppliedPanelH = 0;
+
+    function getArSafePanelGeometry(yCandidate, ignoreCachedY = false) {
+        const nodeW = (node && node.size && node.size[0]) ? node.size[0] : AR_DEFAULT_WIDTH;
+        const nodeH = (node && node.size && node.size[1]) ? node.size[1] : AR_DEFAULT_HEIGHT;
+        const dw = arDomWidget;
+        const maxValidY = Math.max(60, nodeH - 20);
+
+        if (!ignoreCachedY && typeof yCandidate === "number" && !isNaN(yCandidate) && yCandidate > 30 && yCandidate < maxValidY) {
+            if (dw) dw.last_y = yCandidate;
+        }
+
+        let realTopY = ignoreCachedY
+            ? 0
+            : ((dw && typeof dw.last_y === "number" && dw.last_y > 30 && dw.last_y < maxValidY)
+                ? dw.last_y
+                : ((dw && typeof dw.y === "number" && dw.y > 30 && dw.y < maxValidY) ? dw.y : 0));
+
+        if (!realTopY || realTopY < 30) {
+            let slotOffset = 28;
+            if (node.outputs && node.outputs.length > 0) {
+                slotOffset = Math.max(slotOffset, 20 + node.outputs.length * 20);
+            }
+            if (node.inputs && node.inputs.length > 0) {
+                slotOffset = Math.max(slotOffset, 20 + node.inputs.length * 20);
+            }
+            let widgetsTotalH = slotOffset + 8;
+            if (node.widgets) {
+                for (const w of node.widgets) {
+                    if (w === dw) break;
+                    if (!w || w.type === "hidden" || w.hidden) continue;
+                    let h = 24;
+                    if (typeof w.computeSize === "function") {
+                        const sz = w.computeSize(nodeW);
+                        if (sz) {
+                            if (sz[1] <= 0) continue;
+                            h = sz[1];
+                        }
+                    }
+                    widgetsTotalH += h + 6;
+                }
+            }
+            realTopY = Math.max(58, widgetsTotalH);
+        }
+
+        const availH = Math.max(AR_MIN_PANEL_HEIGHT, Math.floor(nodeH - realTopY - AR_BOTTOM_MARGIN));
+        return { safeTopY: realTopY, availH, nodeW };
+    }
+
+    function applyArLockedPanelHeight(availH) {
+        const hStr = `${availH}px`;
+        const minStr = `${AR_MIN_PANEL_HEIGHT}px`;
+        arAppliedPanelH = availH;
+        if (
+            panelWrapper.style.height === hStr &&
+            panelWrapper.style.maxHeight === hStr &&
+            panelWrapper.style.minHeight === minStr
+        ) {
+            return false;
+        }
+        arIsApplyingStyle = true;
+        try {
+            panelWrapper.style.setProperty("height", hStr, "important");
+            panelWrapper.style.setProperty("max-height", hStr, "important");
+            panelWrapper.style.setProperty("min-height", minStr, "important");
+        } finally {
+            arIsApplyingStyle = false;
+        }
+        return true;
+    }
+
+    const arStyleGuardObserver = (typeof MutationObserver !== "undefined")
+        ? new MutationObserver(() => {
+            if (arIsApplyingStyle) return;
+            if (arAppliedPanelH >= AR_MIN_PANEL_HEIGHT) {
+                applyArLockedPanelHeight(arAppliedPanelH);
+            }
+        })
+        : null;
+    if (arStyleGuardObserver) {
+        arStyleGuardObserver.observe(panelWrapper, { attributes: true, attributeFilter: ["style"] });
+    }
+
+    function updateArPanelDimensions(forceUpdate = false) {
+        if (!node || !node.size) return;
+        const { availH, nodeW } = getArSafePanelGeometry();
+        const hStr = `${availH}px`;
+        const minStr = `${AR_MIN_PANEL_HEIGHT}px`;
+        const styleDrifted = (
+            panelWrapper.style.height !== hStr ||
+            panelWrapper.style.maxHeight !== hStr ||
+            panelWrapper.style.minHeight !== minStr
+        );
+        const layoutKey = `${availH}_${nodeW}`;
+        if (!forceUpdate && !styleDrifted && layoutKey === arLastPanelLayoutKey) {
+            return;
+        }
+        arLastPanelLayoutKey = layoutKey;
+        applyArLockedPanelHeight(availH);
+    }
+
+    if (typeof node.addDOMWidget === "function") {
+        arDomWidget = node.addDOMWidget("aspect_ratio_table_panel", "custom_ui", panelWrapper, {
+            serialize: false,
+            hideInPanel: true,
+            getHeight() {
+                return getArSafePanelGeometry().availH;
+            },
+            getMinHeight() {
+                return AR_MIN_PANEL_HEIGHT;
+            },
+            getValue() {
+                return "";
+            },
+            setValue() { }
+        });
+
+        applyArLockedPanelHeight(getArSafePanelGeometry().availH);
+        arDomWidget.computeSize = () => [330, AR_MIN_PANEL_HEIGHT];
+
+        const origDraw = arDomWidget.draw;
+        arDomWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            const { safeTopY, availH } = getArSafePanelGeometry(y);
+            if (origDraw) {
+                origDraw.call(this, ctx, targetNode, widgetWidth, safeTopY, availH);
+            }
+            const hStr = `${availH}px`;
+            const minStr = `${AR_MIN_PANEL_HEIGHT}px`;
+            const styleDrifted = (
+                panelWrapper.style.height !== hStr ||
+                panelWrapper.style.maxHeight !== hStr ||
+                panelWrapper.style.minHeight !== minStr
+            );
+            const drawKey = `${safeTopY}_${node.size?.[0] || 0}_${node.size?.[1] || 0}`;
+            if (styleDrifted || drawKey !== arLastDrawLayoutKey) {
+                arLastDrawLayoutKey = drawKey;
+                updateArPanelDimensions(styleDrifted);
+            }
+        };
+
+        chainCallback(node, "onSelected", function () {
+            arLastDrawLayoutKey = "";
+            updateArPanelDimensions(true);
+            requestAnimationFrame(() => updateArPanelDimensions(true));
+        });
+
+        chainCallback(node, "onDeselected", function () {
+            arLastDrawLayoutKey = "";
+            updateArPanelDimensions(true);
+            requestAnimationFrame(() => updateArPanelDimensions(true));
+        });
+
+        chainCallback(node, "onResize", function (size) {
+            if (size) {
+                size[0] = Math.max(size[0], 330);
+                size[1] = Math.max(size[1], 320);
+            }
+            arLastDrawLayoutKey = "";
+            updateArPanelDimensions(true);
+        });
+
+        chainCallback(node, "onRemoved", function () {
+            arStyleGuardObserver?.disconnect();
+        });
+    }
 
     // 默认执行初次渲染（恢复已持久化保存的数据）
     renderList();
 
-    // 调整节点默认尺寸
+    // 调整节点默认尺寸并同步底部框高度
     setTimeout(() => {
-        node.size[0] = Math.max(node.size[0], 350);
-        node.size[1] = Math.max(node.size[1], 440);
-        node.graph?.setDirtyCanvas(true, true);
+        if (node.size) {
+            const nextW = Math.max(node.size[0], AR_DEFAULT_WIDTH);
+            const nextH = Math.max(node.size[1], AR_DEFAULT_HEIGHT);
+            if (nextW !== node.size[0] || nextH !== node.size[1]) {
+                node.size[0] = nextW;
+                node.size[1] = nextH;
+                if (typeof node.setSize === "function") {
+                    node.setSize([nextW, nextH]);
+                }
+            }
+            arLastDrawLayoutKey = "";
+            updateArPanelDimensions(true);
+            node.graph?.setDirtyCanvas(true, true);
+        }
     }, 60);
 }

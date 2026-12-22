@@ -8,6 +8,7 @@ const TARGET_NODE_KINDS = {
 const DEFAULT_WIDTH = 370;
 const DEFAULT_HEIGHT = 480;
 const MIN_PANEL_HEIGHT = 310;
+const BOTTOM_MARGIN = 16;
 
 function chainCallback(object, property, callback) {
     if (object == undefined) return;
@@ -27,13 +28,20 @@ function ensureStylesInjected() {
     const style = document.createElement("style");
     style.id = "tt-bin-multi-loader-styles";
     style.textContent = `
+        .tt-bml-panel-wrapper {
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+            box-sizing: border-box;
+        }
         .tt-bml-panel {
             display: flex;
             flex-direction: column;
             gap: 6px;
             padding: 7px;
             width: 100%;
-            height: 100%;
+            flex: 1;
+            min-height: 0;
             box-sizing: border-box;
             background: #131722;
             border: 1px solid #2b3345;
@@ -480,8 +488,11 @@ function setupBinMultiLoaderUI(node, nodeKind) {
     };
 
     // ---------------- DOM 结构构建 ----------------
+    const panelWrapper = document.createElement("div");
+    panelWrapper.className = "tt-bml-panel-wrapper";
     const panel = document.createElement("div");
     panel.className = "tt-bml-panel";
+    panelWrapper.appendChild(panel);
 
     // 阻止滚动事件在可滚动容器内部触发画布缩放
     panel.addEventListener("wheel", (e) => {
@@ -1033,19 +1044,27 @@ function setupBinMultiLoaderUI(node, nodeKind) {
         node.graph?.setDirtyCanvas(true, true);
     });
 
-    // ---------------- DOMWidget 挂载与防收缩高度锁定 ----------------
-    function getSafePanelGeometry(yCandidate) {
+    // ---------------- DOMWidget 挂载与防收缩高度锁定（对齐 VideoClipLoader） ----------------
+    let lastDrawLayoutKey = "";
+    let lastPanelLayoutKey = "";
+    let isApplyingPanelStyle = false;
+    let appliedPanelH = 0;
+
+    function getSafePanelGeometry(yCandidate, ignoreCachedY = false) {
         const nodeW = (node && node.size && node.size[0]) ? node.size[0] : DEFAULT_WIDTH;
         const nodeH = (node && node.size && node.size[1]) ? node.size[1] : DEFAULT_HEIGHT;
         const dw = node._ttBmlDomWidget;
+        const maxValidY = Math.max(60, nodeH - 20);
 
-        if (typeof yCandidate === "number" && !isNaN(yCandidate) && yCandidate > 30 && yCandidate < Math.max(60, nodeH - 20)) {
+        if (!ignoreCachedY && typeof yCandidate === "number" && !isNaN(yCandidate) && yCandidate > 30 && yCandidate < maxValidY) {
             if (dw) dw.last_y = yCandidate;
         }
 
-        let realTopY = (dw && typeof dw.last_y === "number" && dw.last_y > 30 && dw.last_y < Math.max(60, nodeH - 20))
-            ? dw.last_y
-            : ((dw && typeof dw.y === "number" && dw.y > 30 && dw.y < Math.max(60, nodeH - 20)) ? dw.y : 0);
+        let realTopY = ignoreCachedY
+            ? 0
+            : ((dw && typeof dw.last_y === "number" && dw.last_y > 30 && dw.last_y < maxValidY)
+                ? dw.last_y
+                : ((dw && typeof dw.y === "number" && dw.y > 30 && dw.y < maxValidY) ? dw.y : 0));
 
         if (!realTopY || realTopY < 30) {
             let slotOffset = 28;
@@ -1074,30 +1093,26 @@ function setupBinMultiLoaderUI(node, nodeKind) {
             realTopY = Math.max(58, widgetsTotalH);
         }
 
-        const bottomMargin = 14;
-        const availH = Math.max(MIN_PANEL_HEIGHT, Math.floor(nodeH - realTopY - bottomMargin));
-        return { safeTopY: realTopY, availH };
+        const availH = Math.max(MIN_PANEL_HEIGHT, Math.floor(nodeH - realTopY - BOTTOM_MARGIN));
+        return { safeTopY: realTopY, availH, nodeW };
     }
-
-    let isApplyingPanelStyle = false;
-    let appliedPanelH = 0;
 
     function applyLockedPanelHeight(availH) {
         const hStr = `${availH}px`;
         const minStr = `${MIN_PANEL_HEIGHT}px`;
         appliedPanelH = availH;
         if (
-            panel.style.height === hStr &&
-            panel.style.maxHeight === hStr &&
-            panel.style.minHeight === minStr
+            panelWrapper.style.height === hStr &&
+            panelWrapper.style.maxHeight === hStr &&
+            panelWrapper.style.minHeight === minStr
         ) {
             return false;
         }
         isApplyingPanelStyle = true;
         try {
-            panel.style.setProperty("height", hStr, "important");
-            panel.style.setProperty("max-height", hStr, "important");
-            panel.style.setProperty("min-height", minStr, "important");
+            panelWrapper.style.setProperty("height", hStr, "important");
+            panelWrapper.style.setProperty("max-height", hStr, "important");
+            panelWrapper.style.setProperty("min-height", minStr, "important");
         } finally {
             isApplyingPanelStyle = false;
         }
@@ -1107,25 +1122,38 @@ function setupBinMultiLoaderUI(node, nodeKind) {
     const styleGuardObserver = (typeof MutationObserver !== "undefined")
         ? new MutationObserver(() => {
             if (isApplyingPanelStyle) return;
-            if (typeof appliedPanelH === "number" && appliedPanelH >= MIN_PANEL_HEIGHT) {
+            if (appliedPanelH >= MIN_PANEL_HEIGHT) {
                 applyLockedPanelHeight(appliedPanelH);
             }
         })
         : null;
     if (styleGuardObserver) {
-        styleGuardObserver.observe(panel, { attributes: true, attributeFilter: ["style"] });
+        styleGuardObserver.observe(panelWrapper, { attributes: true, attributeFilter: ["style"] });
     }
 
-    function syncPanelSize(yCandidate) {
-        const { availH } = getSafePanelGeometry(yCandidate);
+    function updatePanelDimensions(forceUpdate = false) {
+        if (!node || !node.size) return;
+        const { availH, nodeW } = getSafePanelGeometry();
+        const hStr = `${availH}px`;
+        const minStr = `${MIN_PANEL_HEIGHT}px`;
+        const styleDrifted = (
+            panelWrapper.style.height !== hStr ||
+            panelWrapper.style.maxHeight !== hStr ||
+            panelWrapper.style.minHeight !== minStr
+        );
+        const layoutKey = `${availH}_${nodeW}`;
+        if (!forceUpdate && !styleDrifted && layoutKey === lastPanelLayoutKey) {
+            return;
+        }
+        lastPanelLayoutKey = layoutKey;
         applyLockedPanelHeight(availH);
     }
 
     let domWidget = null;
     if (typeof node.addDOMWidget === "function") {
-        domWidget = node.addDOMWidget("multi_loader_panel", "custom_ui", panel, {
+        domWidget = node.addDOMWidget("multi_loader_panel", "custom_ui", panelWrapper, {
             serialize: false,
-            hideOnZoom: false,
+            hideInPanel: true,
             getHeight() {
                 return getSafePanelGeometry().availH;
             },
@@ -1150,17 +1178,30 @@ function setupBinMultiLoaderUI(node, nodeKind) {
             if (origDraw) {
                 origDraw.call(this, ctx, targetNode, widgetWidth, safeTopY, availH);
             }
-            applyLockedPanelHeight(availH);
+            const hStr = `${availH}px`;
+            const minStr = `${MIN_PANEL_HEIGHT}px`;
+            const styleDrifted = (
+                panelWrapper.style.height !== hStr ||
+                panelWrapper.style.maxHeight !== hStr ||
+                panelWrapper.style.minHeight !== minStr
+            );
+            const drawKey = `${safeTopY}_${node.size?.[0] || 0}_${node.size?.[1] || 0}`;
+            if (styleDrifted || drawKey !== lastDrawLayoutKey) {
+                lastDrawLayoutKey = drawKey;
+                updatePanelDimensions(styleDrifted);
+            }
         };
 
         chainCallback(node, "onSelected", function () {
-            syncPanelSize();
-            requestAnimationFrame(() => syncPanelSize());
+            lastDrawLayoutKey = "";
+            updatePanelDimensions(true);
+            requestAnimationFrame(() => updatePanelDimensions(true));
         });
 
         chainCallback(node, "onDeselected", function () {
-            syncPanelSize();
-            requestAnimationFrame(() => syncPanelSize());
+            lastDrawLayoutKey = "";
+            updatePanelDimensions(true);
+            requestAnimationFrame(() => updatePanelDimensions(true));
         });
 
         chainCallback(node, "onResize", function (size) {
@@ -1168,7 +1209,8 @@ function setupBinMultiLoaderUI(node, nodeKind) {
                 size[0] = Math.max(size[0], 330);
                 size[1] = Math.max(size[1], 390);
             }
-            syncPanelSize();
+            lastDrawLayoutKey = "";
+            updatePanelDimensions(true);
         });
     }
 
@@ -1205,8 +1247,17 @@ function setupBinMultiLoaderUI(node, nodeKind) {
     setTimeout(() => {
         hideStateWidget();
         if (node.size) {
-            node.size[0] = Math.max(node.size[0], DEFAULT_WIDTH);
-            node.size[1] = Math.max(node.size[1], DEFAULT_HEIGHT);
+            const nextW = Math.max(node.size[0], DEFAULT_WIDTH);
+            const nextH = Math.max(node.size[1], DEFAULT_HEIGHT);
+            if (nextW !== node.size[0] || nextH !== node.size[1]) {
+                node.size[0] = nextW;
+                node.size[1] = nextH;
+                if (typeof node.setSize === "function") {
+                    node.setSize([nextW, nextH]);
+                }
+            }
+            lastDrawLayoutKey = "";
+            updatePanelDimensions(true);
             node.graph?.setDirtyCanvas(true, true);
         }
     }, 60);
